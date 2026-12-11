@@ -7,6 +7,8 @@ import { WebSocket } from "ws";
 import { adminWithTotp, Browser, ORIGIN, protectWithTotp, SETUP_TOKEN, startServer, totpNow } from "./helpers/server";
 import { SoftWebAuthn } from "./helpers/soft-webauthn";
 import { resetLimits } from "../server/core/http";
+import { base64urlDecode } from "../server/core/crypto";
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 
 let srv: Awaited<ReturnType<typeof startServer>>;
 let admin: Awaited<ReturnType<typeof adminWithTotp>>;
@@ -44,6 +46,27 @@ describe("the server's identity", () => {
     // Another origin or nonce does not verify.
     expect(crypto.verify(null, Buffer.from(`miblo-relay-identity-v1|https://evil.example|${nonce}`), pub, Buffer.from(String(r.data.sig), "base64url"))).toBe(false);
     expect((await json("/api/server/identity", { method: "POST", body: JSON.stringify({ nonce: "short" }) })).status).toBe(400);
+  });
+
+  it("publishes a hybrid identity: an ML-DSA-65 key bound to the Ed25519 key and origin, and a second signature on every challenge", async () => {
+    const doc = await json("/.well-known/miblo-relay.json");
+    const keys = doc.data.keys as { alg: string; key: string }[];
+    expect(keys.map((k) => k.alg)).toEqual(["Ed25519", "ML-DSA-65"]);
+    expect(keys[0].key).toBe(doc.data.key);
+    const key2 = base64urlDecode(keys[1].key);
+    expect(key2.length).toBe(1952);
+    const binding = doc.data.binding as { sig: string; sig2: string };
+    const text = new TextEncoder().encode(`miblo-relay-keys-v1|${ORIGIN}|${doc.data.key}|${keys[1].key}`);
+    const pub = crypto.createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: String(doc.data.key) }, format: "jwk" });
+    expect(crypto.verify(null, text, pub, Buffer.from(binding.sig, "base64url"))).toBe(true);
+    expect(ml_dsa65.verify(base64urlDecode(binding.sig2), text, key2)).toBe(true);
+    // The same key on every read (derived from SERVER_IDENTITY_KEY, not made per start).
+    expect(((await json("/.well-known/miblo-relay.json")).data.keys as { key: string }[])[1].key).toBe(keys[1].key);
+    const nonce = b64(24);
+    const r = await json("/api/server/identity", { method: "POST", body: JSON.stringify({ nonce }) });
+    const msg = new TextEncoder().encode(`miblo-relay-identity-v1|${ORIGIN}|${nonce}`);
+    expect(ml_dsa65.verify(base64urlDecode(String(r.data.sig2)), msg, key2)).toBe(true);
+    expect(ml_dsa65.verify(base64urlDecode(String(r.data.sig2)), new TextEncoder().encode(`miblo-relay-identity-v1|https://evil.example|${nonce}`), key2)).toBe(false);
   });
 
   it("sets the security headers and a strict CSP on every answer", async () => {

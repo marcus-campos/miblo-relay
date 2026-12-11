@@ -90,7 +90,7 @@ const ROUTES: Route[] = [
     const parsed = S.identityChallengeSchema.safeParse(data);
     if (!parsed.success) return error("invalid_request", 400);
     const o = publicOrigin(scope.env)!;
-    return json({ sig: await signIdentity(scope.env.SERVER_IDENTITY_KEY, o.origin, parsed.data.nonce) });
+    return json(await signIdentity(scope.env.SERVER_IDENTITY_KEY, o.origin, parsed.data.nonce));
   }),
 
   // --- setup and signing in ---
