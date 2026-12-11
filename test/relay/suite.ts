@@ -234,6 +234,25 @@ describe("relay room: webhooks", () => {
     expect(await res.json()).toEqual({ e });
   });
 
+  it("envelope v2: the largest hybrid delivery fits too; kct and the page's ML-KEM key pass through whole", async () => {
+    const p = pairing();
+    const w = await openWriter(p);
+    await testCall(p.room, "plan", "?set=plus");
+    const big = { d: rand(16), e: { ...env(), kct: rand(1088), ct: "A".repeat(120 * 1024) } };
+    expect((await call(p.room, "hook", big)).status).toBe(202);
+    await until(() => hooks(w).length === 1);
+    expect(hooks(w)[0]).toMatchObject({ t: "hook", d: big.d, e: big.e });
+    expect((await call(p.room, "hook", { d: rand(16), e: { ...env(), kct: rand(100) } })).status).toBe(400);
+    expect((await call(p.room, "hookask", { q: rand(16), hook: "habc123def", op: "list", epk: env().epk, kpk: rand(100) })).status).toBe(400);
+    const q = { q: rand(16), hook: "habc123def", op: "list", epk: env().epk, kpk: rand(1184) };
+    const pending = call(p.room, "hookask", q);
+    await until(() => w.messages.some((m) => m.t === "hook_ask"));
+    expect(w.messages.find((m) => m.t === "hook_ask")).toEqual({ t: "hook_ask", ...q });
+    const e = { ...env(), kct: rand(1088) };
+    w.send({ t: "hook_answer", q: q.q, e });
+    expect(await (await pending).json()).toEqual({ e });
+  });
+
   it("'hooks changed' reaches the writer; the internal paths are not public", async () => {
     const p = pairing();
     const w = await openWriter(p);

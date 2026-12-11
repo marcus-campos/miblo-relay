@@ -51,6 +51,8 @@ import {
   HID_RE,
   HOOKS_CHANGED,
   isHookEnvelope,
+  hookEnvelopeOf,
+  HOOK_KEM_RE,
   type HookEnvelope,
   type Plan,
   type PushKind,
@@ -709,7 +711,7 @@ export class RelayRoom {
     if (typeof body.d !== "string" || !HOOK_ID22_RE.test(body.d) || !isHookEnvelope(body.e, HOOKS.deliveryCtMax)) return new Response("bad request", { status: 400 });
     if (this.plan() !== "plus") return new Response("plan", { status: 402 });
     const now = this.now();
-    const item: StoredHook = { d: body.d, at: now, e: { epk: body.e.epk, iv: body.e.iv, ct: body.e.ct } };
+    const item: StoredHook = { d: body.d, at: now, e: hookEnvelopeOf(body.e) };
     await this.ctx.storage.put(hookKey(now, body.d), item);
     const all = [...(await this.ctx.storage.list<StoredHook>({ prefix: "hk:" })).keys()];
     const extra = all.length - HOOKS.queueMax;
@@ -778,13 +780,14 @@ export class RelayRoom {
    */
   private async hookAskRequest(request: Request): Promise<Response> {
     if (request.method !== "POST") return new Response("method not allowed", { status: 405 });
-    let body: { q?: unknown; hook?: unknown; op?: unknown; d?: unknown; epk?: unknown };
+    let body: { q?: unknown; hook?: unknown; op?: unknown; d?: unknown; epk?: unknown; kpk?: unknown };
     try {
       body = (await request.json()) as typeof body;
     } catch {
       return new Response("bad request", { status: 400 });
     }
-    const { q, hook, op, d, epk } = body;
+    // `kpk` (envelope v2): the page's ML-KEM-768 key; the computer then answers hybrid.
+    const { q, hook, op, d, epk, kpk } = body;
     if (
       typeof q !== "string" ||
       !HOOK_ID22_RE.test(q) ||
@@ -794,7 +797,8 @@ export class RelayRoom {
       !(HOOK_OPS as readonly string[]).includes(op) ||
       (d !== undefined && (typeof d !== "string" || !HOOK_ID22_RE.test(d))) ||
       typeof epk !== "string" ||
-      !/^[A-Za-z0-9_-]{87}$/.test(epk)
+      !/^[A-Za-z0-9_-]{87}$/.test(epk) ||
+      (kpk !== undefined && (typeof kpk !== "string" || !HOOK_KEM_RE.test(kpk)))
     ) {
       return new Response("bad request", { status: 400 });
     }
@@ -813,7 +817,7 @@ export class RelayRoom {
         resolve(e);
       });
     });
-    const out = JSON.stringify({ t: "hook_ask", q, hook, op, ...(d ? { d } : {}), epk });
+    const out = JSON.stringify({ t: "hook_ask", q, hook, op, ...(d ? { d } : {}), epk, ...(kpk ? { kpk } : {}) });
     for (const w of writers) {
       try {
         w.send(out);
@@ -829,7 +833,7 @@ export class RelayRoom {
   /** {"t":"hook_answer","q","e"}: hands the sealed answer to the question waiting for it. */
   private hookAnswer(q: unknown, e: unknown): void {
     if (typeof q !== "string" || !HOOK_ID22_RE.test(q) || !isHookEnvelope(e, HOOKS.answerCtMax)) return;
-    this.asks.get(q)?.({ epk: e.epk, iv: e.iv, ct: e.ct });
+    this.asks.get(q)?.(hookEnvelopeOf(e));
   }
 
   /** Webhooks: the account's hooks changed; the writer reads them itself (fixed frame, nothing kept). */

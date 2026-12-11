@@ -418,9 +418,16 @@ export const HID_RE = /^h[a-z0-9]{9}$/;
 /** What the account side tells the writer when the account's hooks changed (fixed, nothing in it). */
 export const HOOKS_CHANGED = '{"t":"hooks_changed"}';
 
-export type HookEnvelope = { epk: string; iv: string; ct: string };
+/** `kct` (envelope v2, hybrid): the ML-KEM-768 ciphertext (1088 bytes) to the recipient's KEM key. */
+export type HookEnvelope = { epk: string; iv: string; ct: string; kct?: string };
+/** An ML-KEM-768 ciphertext (1088 bytes) and public key (1184 bytes), base64url. */
+export const HOOK_KCT_RE = /^[A-Za-z0-9_-]{1451}$/;
+export const HOOK_KEM_RE = /^[A-Za-z0-9_-]{1579}$/;
 
-/** {epk, iv, ct}: an ephemeral P-256 point (65 bytes raw), a 12-byte iv, ct within `maxCt`. */
+/**
+ * {epk, iv, ct} (v1) or {epk, kct, iv, ct} (v2): an ephemeral P-256 point (65 bytes raw), the
+ * ML-KEM-768 ciphertext in v2, a 12-byte iv, ct within `maxCt`.
+ */
 export function isHookEnvelope(v: unknown, maxCt: number): v is HookEnvelope {
   if (!v || typeof v !== "object" || Array.isArray(v)) return false;
   const e = v as Record<string, unknown>;
@@ -432,6 +439,12 @@ export function isHookEnvelope(v: unknown, maxCt: number): v is HookEnvelope {
     typeof e.ct === "string" &&
     e.ct.length >= 22 &&
     e.ct.length <= maxCt &&
-    B64URL_RE.test(e.ct)
+    B64URL_RE.test(e.ct) &&
+    (e.kct === undefined || (typeof e.kct === "string" && HOOK_KCT_RE.test(e.kct)))
   );
+}
+
+/** The envelope as kept and forwarded: its known fields only (`kct` only when there is one). */
+export function hookEnvelopeOf(e: HookEnvelope): HookEnvelope {
+  return { epk: e.epk, ...(e.kct !== undefined ? { kct: e.kct } : {}), iv: e.iv, ct: e.ct };
 }
