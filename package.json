@@ -21,6 +21,7 @@
     "cf:secrets": "node scripts/cf-secrets.mjs"
   },
   "dependencies": {
+    "@noble/post-quantum": "0.8.0",
     "ws": "8.21.0",
     "zod": "4.6.5"
   },
