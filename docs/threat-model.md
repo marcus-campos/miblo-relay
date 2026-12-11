@@ -141,6 +141,26 @@ Same as a malicious miblo.ai, against the same defenses:
   secrets) out of backups others can read, or back up the database alone.
 - Session contents are never on the server, so a stolen disk reveals none of them.
 
+## A quantum computer later (harvest now, decrypt later)
+
+Someone may record this server's traffic and database today and break the classic algorithms with a
+quantum computer later. From this version on (protocol.md, "Post-quantum"):
+
+- **Grants** to phones that have an ML-KEM-768 key are sealed with P-256 ECDH and ML-KEM-768 (v7)
+  and signed by the computer with ECDSA P-256 and ML-DSA-65. A recorded v7 grant stays closed while
+  either half holds. Grants still sealed v6 (an older phone, an older plugin, or before the computer
+  re-sealed them) are as safe as P-256. The room keys are not rotated at the upgrade, by decision,
+  so nobody has to pair again; they change at the next normal rotation.
+- **This server's identity** gains an ML-DSA-65 key derived from `SERVER_IDENTITY_KEY` (no new
+  secret). A plugin that pinned only the Ed25519 key adds the ML-DSA-65 key when both binding
+  signatures check; from then on it needs both signatures. The ML-DSA key of a server pinned
+  before is introduced under the classic pin.
+- **Stays classic:** the 6-digit code exchange (its key protects nothing that lasts: only the two
+  confirmation tags), Web Push and VAPID, passkeys (WebAuthn), and TLS as your proxy negotiates it.
+  The code exchange's first contact is authenticated classically; only an attacker active during
+  the pairing, with a quantum computer, could abuse that.
+- **Webhooks:** this server seals no deliveries; its rooms carry the v2 envelope's fields whole.
+
 ## Residual risks (accepted)
 
 - **Trust on first use:** the first `miblo server set` trusts the key the server presents; compare

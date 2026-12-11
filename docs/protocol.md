@@ -1379,6 +1379,56 @@ without the person's own keys, enrollment and (for an allow) biometric.
 | (v7) Account takeover (recovery code or a passkey of the attacker's) | on miblo.ai every use of a recovery code, failed attempts (at most hourly) and every new passkey send the security notice e-mail; a self-hosted server has no e-mail and logs these events (`account_security`) instead; either way a new phone still gets nothing without the code shown on the computer | relay `test/api.test.ts` (the code path) |
 | (v8) A compromised phone app or a stolen unlocked phone uses the panic button to end the person's sessions, or someone turns the bridge back on from afar | a panic needs an enrolled phone's MAC key and its passkey with user verification over a fresh nonce and time, checked like a reply; it can only end sessions and lock, never start anything; turning the bridge back on is only at the computer (desktop app, or `miblo panic clear` refused under an AI agent), never a frame. Residual: a panic is a denial of service by design: whoever passes the phone's biometric can end the sessions | plugin `panic.test.js` (MAC, no UV, other challenge, stale, replay, other phone, the lock in hooks, CLI, status line and bridge start, clear refused under an agent), web `phone-panic.test.ts` (shared vector, hold, flow) |
 
+## Post-quantum: hybrid grants, identities and webhooks (2026-12)
+
+After the NSA advisory of 2026-12-02, everything in Miblo+ that keeps a secret for longer than one session is sealed or signed twice: once with the classic algorithm it already used and once with a NIST post-quantum one. A secret stays safe while either half holds. Nothing is post-quantum only. The library is `@noble/post-quantum` 0.8.0 (pinned exactly; the plugin carries the same code vendored in `plugin/lib/vendor/noble-post-quantum/`, checked by SHA-256 in `plugin/scripts/vendor-noble-pq.sh`).
+
+Every change is additive and negotiated. A phone, plugin or server that predates it sees exactly what it saw before, and nobody has to pair again.
+
+### Grants v7 (P-256 ECDH + ML-KEM-768)
+
+- **The phone's key.** Each phone identity gains an ML-KEM-768 key pair next to its P-256 one. The browser keeps the 64-byte seed in IndexedDB, wrapped by a non-extractable AES-GCM key (AAD `miblo-kem-seed-v1`); the native app keeps it in SecureStore. The public key (`kem`, 1184 bytes) travels in `POST /api/phones` and in the computer's listing.
+- **Binding the key to the phone.**
+  - A new identity on a server that answers `kem: true` on `GET /api/phones` takes an id derived from its key: `kemPhoneId(kem)` = first 12 bytes of SHA-256(`miblo-phone-id-kem-v1|` + kem), followed by 4 bytes of SHA-256(`miblo-phone-id-mark-v1|` + those 12). The id is in the code exchange's sid and the passkey challenges, so the server cannot swap the key without changing the id. A new plugin refuses (`kem_mismatch`) an id that claims a key the listing lacks or replaces.
+  - An identity made before keeps its id. After it opens a classic grant, it publishes its key with `PUT /api/phones/<id>/kem {device, kem, mac}`, where `mac` = HMAC-SHA256(macKey from that computer's grant, `miblo-kem-v7|<id>|<kem>`). The server cannot make that MAC. The server keeps the key once (409 `kem_changed` for another) and shows the MAC only to that computer. The computer checks it and pins the key in `phones.json`. The pin is set once and never removed.
+- **Sealing.** `ikm = ECDH(P-256) shared secret || ML-KEM-768 shared secret`, `key = HKDF-SHA256(ikm, salt = "miblo-grant-v7|<phone>|<room>", info = "miblo-grant-v7|<phone pub>|<H(kem)>|<epk>|<H(kct)>")` where H is base64url SHA-256 of the base64url text. The key and the KEM ciphertext are hashed into `info` because Node's HKDF caps `info` at 1024 bytes. Then AES-256-GCM with AAD `v7|grant|<phone>|<room>|<epoch>`.
+- **The grant.** `{v: 7, room, epoch, epk, kct, iv, ct, cpub, cpq, sig, sig2}`. `kct` is the ML-KEM ciphertext; `cpq` is the computer's ML-DSA-65 public key. `sig` (ECDSA P-256) and `sig2` (ML-DSA-65) both sign `miblo-grant-sig-v7|phone|room|epoch|epk|kct|iv|ct|cpub|cpq`. The phone needs both.
+- **The server.** It accepts the larger sizes only in a body that says `v: 7` and has every v7 field. A v7 body that misses one is refused, never stored as v6. A v7 grant replaces the computer's v6 row for that phone: the server keeps no classic copy next to it. `PUT .../grant` answers `{ok: true, v}` with what it stored. A plugin that sent v7 and is not told `v: 7` (an older server) does not mark it sent and tries again on the next pass.
+- **Re-sealing.** A computer re-seals a phone's grant as v7 as soon as it knows the phone's key: same room keys, no rotation, nothing for the person to do. Until the v7 grant is stored, the v6 one stays usable. Re-sealing again gives the same result.
+- **Downgrade.** Once a computer has a phone's key it never sends that phone v6 again. Once a phone has a v7 grant from a computer, the pin notes it (`v7`). A classic grant from that computer afterwards (an older plugin installed again) is still taken under the P-256 pin, so the person is never cut off, but the phone says so (`pqChanged`) and drops the pin's post-quantum part until the next code confirmation.
+- **Shared vector.** `plus-pq-vector.json` (plugin `test/fixtures`, miblo-platform `web/tests/fixtures`, miblo-relay `test/fixtures`; identical bytes) fixes the id, the sealing and both signatures.
+
+### The computer's identity (ECDSA P-256 + ML-DSA-65)
+
+Each computer gains an ML-DSA-65 key in `computer-identity-pq.json` (mode 0600, created once, independent of the P-256 key). `cpq` travels in v7 grants and in the code confirmation. A phone that confirms a computer's code while that computer sends v7 pins `cpq` with `cpub`. A pin made before has only `cpub`: it gains `cpq` at the next code confirmation for that computer, never silently from a grant. If a pinned `cpq` stops matching, the phone does not lock the person out: it keeps trusting the P-256 pin, drops the PQ part of that pin, says so (`pqChanged`), and pins again at the next confirmation. A swapped ML-DSA key alone therefore cannot get anything in, because the P-256 signature must still match the pin.
+
+### The server's identity (Ed25519 + ML-DSA-65)
+
+A self-hosted server derives an ML-DSA-65 key from its `SERVER_IDENTITY_KEY` (HKDF, label `miblo-relay-identity-mldsa65-v1`), so there is no new secret to keep. `/.well-known/miblo-relay.json` gains `keys[]` and a `binding {sig, sig2}` over `miblo-relay-keys-v1|<origin>|<ed25519>|<ml-dsa>`. The identity challenge answers `{sig, sig2}`. A plugin pins the ML-DSA key with the Ed25519 one. An older pin gains it only when both binding signatures check and the Ed25519 key matches the pin. Once the ML-DSA key is pinned, `sig2` is required. Older plugins read only the Ed25519 fields, which did not change.
+
+### Webhook envelope v2
+
+The computer registers an ML-KEM-768 key with its P-256 key (`PUT /api/plus/hooks/key {pub, kem}`). A server that keeps it answers `{v: 2}` and seals every delivery as `miblo-hook-v2`: HKDF-SHA256 over ECDH(P-256) || ML-KEM-768 shared secrets, salt = epk, info = label | recipient P-256 key | SHA-256(KEM key) | SHA-256(kct), then AES-256-GCM with AAD = label. The envelope is `{epk, kct, iv, ct}`. Plugins without v2 register P-256 alone and keep getting v1. The account page's inspector also sends an ML-KEM key (`kpk`), and v2 plugins answer `miblo-hook-answer-v2`. The Worker receives the webhook in plaintext over HTTPS, so the envelope protects the room queue and the way to the computer, not the Worker itself; choosing v1 for an old plugin is no downgrade a third party can force. A self-hosted server seals no deliveries; its rooms only carry the v2 fields.
+
+### The code exchange (CPace) stays classic
+
+The 6-digit code exchange (v7, X25519 CPace) is not changed. Its session key only makes the two confirmation tags (`tag`, `conf`); nothing is encrypted under it, and the grant that follows travels under ECDH + ML-KEM. A transcript recorded today and broken later by a quantum computer yields a code that expired 15 minutes after it was shown and a key that protected nothing. The one thing a quantum attacker could do is be active during the pairing itself, which no one can do yet. That is the same for the first contact of every pairing: it is authenticated by classic means (the code, the passkey, the account). The LAN code of the Miblo Desk (`lib/lan-pake.js`) also stays classic.
+
+### What stays classic, and why
+
+- **Web Push** (RFC 8291, P-256 ECDH) and **VAPID** (ES256): set by the browsers' push services; no post-quantum variant exists. Each push is short-lived and carries no long-lived key.
+- **Passkeys (WebAuthn)**: the authenticator chooses the algorithm (ES256 or Ed25519). They prove presence now; a future break does not reopen a past approval.
+- **The Cloudflare Access JWT** on the admin pages: Cloudflare's, short-lived.
+- **TLS**: the browser's and Cloudflare's (they already negotiate X25519MLKEM768 where both sides can).
+- **The Miblo Desk on the LAN, its Wi-Fi setup box and firmware 1.x**: unchanged by decision; the device firmware is not touched.
+
+### Residual risks
+
+- Grants sealed v6 before a computer re-seals them (including the MAC key in them) are as safe as P-256. Whoever recorded them can open them with a future quantum computer. The room keys are not rotated at the upgrade, by decision, so nobody has to pair again; they change at the next normal rotation (a phone revoked, a new pairing).
+- The ML-DSA keys of computers and servers paired before are introduced under the classic pin: an attacker who can already forge P-256 or Ed25519 today could introduce its own. The next code confirmation closes it for computers.
+- On the phone, a computer's PQ pin is a check, not a lock: a mismatch is reported and re-pinned at the next confirmation instead of cutting the phone off.
+- The phone's ML-KEM seed lost (app reinstalled, storage cleared) means a new identity, the same as losing the P-256 key: the phone joins again with the usual login and code.
+
 ## Self-hosted servers
 
 A self-hosted Miblo relay implements every endpoint above with the same paths and shapes, so the
