@@ -5,7 +5,7 @@
 // (Miblo+, v4) are stored as non-extractable CryptoKeys: page scripts can use them but can never
 // read their bytes back. Pairings saved before v4 hold no phone identity: they keep working for the
 // status, and Miblo+ actions ask to pair again (a new QR code from the computer).
-import { fromB64url, importMacKey, importPairingKeys, type Pairing } from "@/lib/relay-crypto";
+import { fromB64url, importMacKey, importPairingKeys, type Pairing, type WrappedSeed } from "@/lib/relay-crypto";
 
 /** This phone's identity for one computer (docs/phone-relay-protocol.md v4, "Phones"). */
 export type PhoneIdentity = { id: string; macKey: CryptoKey; credId: string; fp: string; at: number };
@@ -30,8 +30,14 @@ export type StoredPairing = {
   acct?: { device: string; uid?: string; cpub?: string };
 };
 
-/** A computer this phone confirmed (it showed its code, and the person confirmed it here). */
-export type Pin = { cpub: string; device: string; name: string; at: number };
+/**
+ * A computer this phone confirmed (it showed its code, and the person confirmed it here). `cpq`
+ * (hybrid): its ML-DSA-65 key, pinned with the code too: its grants must then carry both
+ * signatures. A pin made before has none until the person confirms that computer's code again
+ * (never added silently). `v7`: that computer already sent this phone a hybrid grant: a classic one
+ * from it is refused from then on.
+ */
+export type Pin = { cpub: string; device: string; name: string; at: number; cpq?: string; v7?: boolean };
 /** One round of the code exchange with one computer (protocol v6 "Verifying a new phone"). */
 export type SasRound = { device: string; commit: string; cpub: string; pnonce: string; at: number; nonce?: string; code?: string; revealedAt?: number; denied?: boolean };
 
@@ -54,6 +60,15 @@ export type AccountIdentity = {
   rounds?: SasRound[];
   /** v7: the code exchanges this phone answered (the key each gave; a grant whose confirmation matches pins its computer). */
   pakes?: PakeRun[];
+  /**
+   * Hybrid grants: this phone's ML-KEM-768 encapsulation key (base64url) and its seed, wrapped by a
+   * non-extractable AES-GCM key (relay-crypto.ts wrapKemSeed). Made with the identity (its id is
+   * derived from the key) or, for an identity made before, once on its next pass. Set once.
+   */
+  kem?: string;
+  kemSeed?: WrappedSeed;
+  /** The computers this phone published its kem to (an identity made before it had one), and when. */
+  kemSent?: { device: string; at: number }[];
 };
 /** v7: one answer this phone gave to a computer's code exchange. */
 export type PakeRun = { device: string; cpub: string; isk: string; at: number };
@@ -168,7 +183,19 @@ export async function loadIdentity(uid: string): Promise<AccountIdentity | null>
 }
 
 export async function saveIdentity(id: AccountIdentity): Promise<void> {
-  await run("readwrite", (s) => s.put(id), IDENTITY);
+  const held = await run<AccountIdentity | undefined>("readonly", (s) => s.get(id.uid) as IDBRequest<AccountIdentity | undefined>, IDENTITY);
+  await run("readwrite", (s) => s.put(withHeldKem(id, held ?? null)), IDENTITY);
+}
+
+/**
+ * The identity to store, keeping the ML-KEM key already held for the same identity: a copy of the
+ * identity read before the key was made (a screen's state) must never drop or replace it (the
+ * computers pinned it, the account keeps the first one).
+ */
+export function withHeldKem(id: AccountIdentity, held: AccountIdentity | null): AccountIdentity {
+  if (!held || held.id !== id.id || !held.kem || !held.kemSeed) return id;
+  if (id.kem === held.kem && id.kemSeed) return id;
+  return { ...id, kem: held.kem, kemSeed: held.kemSeed, kemSent: id.kemSent ?? held.kemSent };
 }
 
 export async function deleteIdentity(uid: string): Promise<void> {

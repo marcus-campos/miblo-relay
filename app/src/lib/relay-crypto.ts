@@ -3,6 +3,9 @@
 // base64url without padding. The key lives only on the computer and the paired phones; the relay
 // sees ciphertext and cannot move a frame to another room, type or channel.
 
+import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
+
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
@@ -279,8 +282,8 @@ export function panicChallenge(room: string, f: PanicFields): Promise<Uint8Array
   return sha256Bytes(`miblo-panic-wa-v8|${room}|${f.phone}|${f.nonce}|${f.ts}`);
 }
 
-/** A pairing a computer sealed to this phone's ECDH key (stored by the account, opened only here). */
-export type Grant = { room: string; epoch: number; epk: string; iv: string; ct: string };
+/** A pairing a computer sealed to this phone's ECDH key (stored by the account, opened only here). `v`/`kct`: v7 (hybrid, below). */
+export type Grant = { room: string; epoch: number; epk: string; iv: string; ct: string; v?: 6 | 7; kct?: string };
 /** `conf` (v7): the computer's confirmation of the code exchange this phone ran with it; pinByCode (account-join.ts) pins that computer with it. */
 export type GrantPayload = { room: string; readToken: string; key: string; macKey: string; epoch: number; name: string; at: number; conf?: string };
 const KEY43 = /^[A-Za-z0-9_-]{43}$/;
@@ -302,7 +305,11 @@ export async function openGrant(priv: CryptoKey, phone: string, g: Grant): Promi
     ["decrypt"],
   );
   const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: fromB64url(g.iv), additionalData: enc.encode(`v6|grant|${phone}|${g.room}|${g.epoch}`) }, key, fromB64url(g.ct));
-  const p = JSON.parse(new TextDecoder().decode(pt)) as Record<string, unknown>;
+  return grantPayloadOf(g, JSON.parse(new TextDecoder().decode(pt)) as Record<string, unknown>);
+}
+
+/** A grant's opened payload, validated against the grant it came in. */
+function grantPayloadOf(g: Grant, p: Record<string, unknown>): GrantPayload {
   if (p.room !== g.room || p.epoch !== g.epoch) throw new Error("bad grant");
   if (typeof p.readToken !== "string" || !KEY43.test(p.readToken) || typeof p.key !== "string" || !KEY43.test(p.key) || typeof p.macKey !== "string" || !KEY43.test(p.macKey)) {
     throw new Error("bad grant");
@@ -355,6 +362,107 @@ export async function verifyGrantSig(phone: string, g: SignedGrant): Promise<boo
     const key = await crypto.subtle.importKey("raw", fromB64url(g.cpub), { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
     const text = ["miblo-grant-sig-v6", phone, g.room, String(g.epoch), g.epk, g.iv, g.ct, g.cpub].join("|");
     return await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, fromB64url(g.sig), enc.encode(text));
+  } catch {
+    return false;
+  }
+}
+
+// --- hybrid grants (grant v7: P-256 ECDH + ML-KEM-768; docs/phone-relay-protocol.md "Post-quantum") -
+// Mirrors the plugin's lib/plus/plus-crypto.js (shared vector: tests/fixtures/plus-pq-vector.json,
+// identical in the plugin and miblo-relay). A phone with an ML-KEM-768 key ("kem", its encapsulation
+// key) gets grants the server would have to break P-256 AND ML-KEM-768 to open:
+//   key = HKDF-SHA256(ikm = ECDH(eph, pub) || ML-KEM.Decaps(kct), salt = "miblo-grant-v7|<phone>|<room>",
+//                     info = "miblo-grant-v7|<pub>|<H(kem)>|<epk>|<H(kct)>"), H(x) = base64url(SHA-256(x)) (x as
+//   base64url text; every public key and the ciphertext bound, within Node's 1024-byte HKDF info limit);
+//   AES-256-GCM, AAD "v7|grant|<phone>|<room>|<epoch>".
+// Both signatures (ECDSA P-256 `sig`, ML-DSA-65 `sig2` by the computer's `cpq`) cover the same text.
+// This phone's id commits to its kem (kemPhoneId), so the server can neither drop nor swap it; an
+// identity made before it had one proves it to each computer with an HMAC under that computer's MAC
+// key (kemMacText). The ML-KEM seed never leaves the phone: the PWA keeps it wrapped by a
+// non-extractable AES-GCM key in IndexedDB (wrapKemSeed), the native app in its secure store.
+
+export const KEM_B64_RE = /^[A-Za-z0-9_-]{1579}$/;
+const KCT_B64_RE = /^[A-Za-z0-9_-]{1451}$/;
+export const CPQ_B64_RE = /^[A-Za-z0-9_-]{2603}$/;
+const SIG2_B64_RE = /^[A-Za-z0-9_-]{4412}$/;
+
+const concatBytes = (...parts: Uint8Array[]): Uint8Array<ArrayBuffer> => {
+  const out = new Uint8Array(new ArrayBuffer(parts.reduce((n, p) => n + p.length, 0)));
+  let i = 0;
+  for (const p of parts) {
+    out.set(p, i);
+    i += p.length;
+  }
+  return out;
+};
+
+/** The id a phone with ML-KEM key `kem` takes: 12 bytes committing to the key, 4 marking the id as one. */
+export async function kemPhoneId(kem: string): Promise<string> {
+  const head = (await sha256Bytes(`miblo-phone-id-kem-v1|${kem}`)).slice(0, 12);
+  const mark = (await sha256Bytes(`miblo-phone-id-mark-v1|${b64url(head)}`)).slice(0, 4);
+  return b64url(concatBytes(head, mark));
+}
+
+/** A fresh ML-KEM-768 seed (64 bytes) and the keys it gives. */
+export function kemKeys(seed: Uint8Array): { kem: string; secretKey: Uint8Array } {
+  if (seed.length !== 64) throw new Error("bad_seed");
+  const { publicKey, secretKey } = ml_kem768.keygen(seed);
+  return { kem: b64url(publicKey), secretKey };
+}
+export const newKemSeed = (): Uint8Array<ArrayBuffer> => crypto.getRandomValues(new Uint8Array(64));
+
+/** The ML-KEM seed as the PWA keeps it: AES-GCM under a non-extractable key (IndexedDB holds the CryptoKey). */
+export type WrappedSeed = { key: CryptoKey; iv: string; ct: string };
+export async function wrapKemSeed(seed: Uint8Array<ArrayBuffer>): Promise<WrappedSeed> {
+  const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: enc.encode("miblo-kem-seed-v1") }, key, seed));
+  return { key, iv: b64url(iv), ct: b64url(ct) };
+}
+export async function unwrapKemSeed(w: WrappedSeed): Promise<Uint8Array<ArrayBuffer>> {
+  return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: fromB64url(w.iv), additionalData: enc.encode("miblo-kem-seed-v1") }, w.key, fromB64url(w.ct)));
+}
+
+/** What a phone admitted before it had an ML-KEM key MACs (with that computer's MAC key) to publish it. */
+export const kemMacText = (phone: string, kem: string) => ["miblo-kem-v7", phone, kem].join("|");
+
+/** A v7 grant as the account hands it back. */
+export type GrantV7 = Grant & { v: 7; kct: string };
+
+/** Opens a v7 grant with this phone's P-256 private key and ML-KEM secret key. Throws when it is not for this phone, room and generation. */
+export async function openGrantV7(priv: CryptoKey, kemSecret: Uint8Array, me: { id: string; pub: string; kem: string }, g: GrantV7): Promise<GrantPayload> {
+  if (g.v !== 7 || !KCT_B64_RE.test(g.kct)) throw new Error("bad grant");
+  const epk = await crypto.subtle.importKey("raw", fromB64url(g.epk), { name: "ECDH", namedCurve: "P-256" }, false, []);
+  const z1 = new Uint8Array(await crypto.subtle.deriveBits({ name: "ECDH", public: epk }, priv, 256));
+  // decapsulate wipes the secret key it is given: a copy.
+  const z2 = ml_kem768.decapsulate(fromB64url(g.kct), Uint8Array.from(kemSecret));
+  const ikm = concatBytes(z1, z2);
+  z1.fill(0);
+  z2.fill(0);
+  const base = await crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveKey"]);
+  ikm.fill(0);
+  const key = await crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: enc.encode(`miblo-grant-v7|${me.id}|${g.room}`), info: enc.encode(`miblo-grant-v7|${me.pub}|${await sha256Text(me.kem)}|${g.epk}|${await sha256Text(g.kct)}`) },
+    base,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["decrypt"],
+  );
+  const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: fromB64url(g.iv), additionalData: enc.encode(`v7|grant|${me.id}|${g.room}|${g.epoch}`) }, key, fromB64url(g.ct));
+  return grantPayloadOf(g, JSON.parse(dec.decode(pt)) as Record<string, unknown>);
+}
+
+export type SignedGrantV7 = GrantV7 & { cpub: string; sig: string; cpq: string; sig2: string };
+
+/** Whether a v7 grant carries valid signatures by BOTH computer keys it names (who they are: the caller's question). */
+export async function verifyGrantSigV7(phone: string, g: SignedGrantV7): Promise<boolean> {
+  try {
+    if (g.v !== 7 || typeof g.cpub !== "string" || !CPUB_RE.test(g.cpub) || typeof g.sig !== "string" || !/^[A-Za-z0-9_-]{86}$/.test(g.sig)) return false;
+    if (typeof g.cpq !== "string" || !CPQ_B64_RE.test(g.cpq) || typeof g.sig2 !== "string" || !SIG2_B64_RE.test(g.sig2) || typeof g.kct !== "string" || !KCT_B64_RE.test(g.kct)) return false;
+    const text = enc.encode(["miblo-grant-sig-v7", phone, g.room, String(g.epoch), g.epk, g.kct, g.iv, g.ct, g.cpub, g.cpq].join("|"));
+    const key = await crypto.subtle.importKey("raw", fromB64url(g.cpub), { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+    if (!(await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, fromB64url(g.sig), text))) return false;
+    return ml_dsa65.verify(fromB64url(g.sig2), text, fromB64url(g.cpq));
   } catch {
     return false;
   }

@@ -56,7 +56,7 @@ import {
   startDeviceAuthorization,
   DEVICES_MAX,
 } from "./devices";
-import { answerPake, answerSas, askAgain, deleteGrant, listPasskeys, listPhones, nudgeComputersLater, phoneModel, phonesForDevice, putGrant, putRequest, registerPhone, revokePhone, waitForGrants } from "./phones";
+import { answerPake, answerSas, askAgain, deleteGrant, listPasskeys, listPhones, nudgeComputersLater, phoneModel, phonesForDevice, putGrant, putPhoneKem, putRequest, registerPhone, revokePhone, waitForGrants } from "./phones";
 
 type Handler = (scope: RequestScope, request: Request, params: string[]) => Promise<Response>;
 type Route = { method: string; path: RegExp; handler: Handler };
@@ -386,7 +386,8 @@ const ROUTES: Route[] = [
     if (!r.ok) return r.response;
     const out = await putGrant(scope, r.device, id, r.data);
     if (!out.ok) return error(out.error, out.status);
-    return json({ ok: true });
+    // `v`: what was stored (6, or 7 for a hybrid grant), so the computer knows it was taken as one.
+    return json({ ok: true, v: out.v });
   }),
   route("DELETE", `/api/plus/phones/${ID}/grant`, async (scope, request, [id]) => {
     const r = await deviceRequest(scope, request, null);
@@ -410,7 +411,8 @@ const ROUTES: Route[] = [
     const blocked = mfaBlock(r.session, "session");
     if (blocked) return blocked;
     // `passkeys` (v7): the public keys of the account's phone passkeys, so this phone can re-use its own.
-    return json({ uid: r.session.user.id, phones: await listPhones(scope, r.session.user.id), passkeys: await listPasskeys(scope, r.session.user.id) });
+    // `kem`: this server stores phones' ML-KEM keys (hybrid grants), so a new identity may derive its id from one.
+    return json({ uid: r.session.user.id, phones: await listPhones(scope, r.session.user.id), passkeys: await listPasskeys(scope, r.session.user.id), kem: true });
   }),
   route("POST", "/api/phones", async (scope, request) => {
     const r = await memberRequest(scope, request, S.phoneRegisterSchema, { mfa: "fresh" });
@@ -450,6 +452,17 @@ const ROUTES: Route[] = [
     if (!r.ok) return r.response;
     if (accountActionLimited(r.session.user.id, "sessions")) return tooMany();
     if (!(await askAgain(scope, r.session.user.id, id))) return error("not_found", 404);
+    nudgeComputersLater(scope, r.session.user.id);
+    return json({ ok: true });
+  }),
+  // Hybrid grants for a phone admitted before it had an ML-KEM-768 key: the key and its HMAC under
+  // the MAC key computer `device` gave this phone (that computer checks it and pins the key).
+  route("PUT", `/api/phones/${ID}/kem`, async (scope, request, [id]) => {
+    const r = await memberRequest(scope, request, S.phoneKemSchema, { mfa: "session" });
+    if (!r.ok) return r.response;
+    if (accountActionLimited(r.session.user.id, "sessions")) return tooMany();
+    const out = await putPhoneKem(scope, r.session.user.id, id, r.data);
+    if (!out.ok) return error(out.error, out.status);
     nudgeComputersLater(scope, r.session.user.id);
     return json({ ok: true });
   }),

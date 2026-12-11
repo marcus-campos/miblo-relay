@@ -16,7 +16,7 @@ const B64 = /^[A-Za-z0-9_-]+$/;
 
 export type Pk = { id: string; x: string; y: string };
 export type Wa = { cred: string; ad: string; cdj: string; sig: string };
-export type PhoneInput = { id: string; name: string; pub: string; att?: string; cdj?: string; pk?: Pk; pkwa?: Wa };
+export type PhoneInput = { id: string; name: string; pub: string; att?: string; cdj?: string; pk?: Pk; pkwa?: Wa; kem?: string };
 /** What the computers show the person about a new phone (approximate, never used for a decision). */
 export type PhoneMeta = { model: string | null; place: string | null };
 export type PhoneRow = {
@@ -33,11 +33,16 @@ export type PhoneRow = {
   revoked_at: string | null;
   pk?: string | null;
   pkwa?: string | null;
+  /** Hybrid grants: the phone's ML-KEM-768 key (set once). */
+  kem?: string | null;
 };
 export type RequestState = "pending" | "confirm" | "denied" | "expired";
 export type PakeRound = { n: number; rs: string; ya: string; wrong: number };
 export type PakeAnswer = { n: number; ya: string; yb: string; tag: string; wa?: Wa };
-export type GrantInput = { room: string; epoch: number; epk: string; iv: string; ct: string; cpub: string; sig: string };
+/** v7 (hybrid): also kct (ML-KEM-768 ciphertext), cpq and sig2 (the computer's ML-DSA-65 key and signature). */
+export type GrantInput = { room: string; epoch: number; epk: string; iv: string; ct: string; cpub: string; sig: string; v?: 6 | 7; kct?: string; cpq?: string; sig2?: string };
+/** An ML-KEM-768 encapsulation key (1184 bytes) is 1579 base64url characters. */
+export const KEM_RE = /^[A-Za-z0-9_-]{1579}$/;
 
 /** The raw uncompressed P-256 point a phone's ECDH public key must be (65 bytes, 0x04 first). */
 export function validPub(pub: string): boolean {
@@ -69,19 +74,19 @@ const placeText = (place: string | null) => (place ? place.split("|").filter(Boo
 
 /** A phone joins the account (the caller checked the session and its fresh second factor). */
 export async function registerPhone(scope: RequestScope, userId: string, input: PhoneInput, now = Date.now(), meta: PhoneMeta = { model: null, place: null }): Promise<RegisterPhoneResult> {
-  if (!PHONE_ID_RE.test(input.id) || !validPub(input.pub)) return { ok: false, error: "invalid_request" };
+  if (!PHONE_ID_RE.test(input.id) || !validPub(input.pub) || (input.kem !== undefined && !KEM_RE.test(input.kem))) return { ok: false, error: "invalid_request" };
   if (!!input.att !== !!input.cdj || !!input.pk !== !!input.pkwa || (input.att && input.pk)) return { ok: false, error: "invalid_request" };
   const ts = new Date(now).toISOString();
   // One statement: the limit is checked and the row inserted together (parallel registrations
   // cannot all pass a count read before any of them was written).
   try {
     const r = await scope.env.DB.prepare(
-      `INSERT INTO account_phones (id, user_id, name, pub, att, cdj, model, place, created_at, pk, pkwa)
-       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?9, ?10, ?7, ?11, ?12
+      `INSERT INTO account_phones (id, user_id, name, pub, att, cdj, model, place, created_at, pk, pkwa, kem)
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?9, ?10, ?7, ?11, ?12, ?13
         WHERE (SELECT COUNT(*) FROM account_phones WHERE user_id = ?2 AND revoked_at IS NULL) < ?8`,
     )
       .bind(input.id, userId, input.name, input.pub, input.att ?? null, input.cdj ?? null, ts, MAX_PHONES, meta.model?.slice(0, 60) ?? null, meta.place?.slice(0, 80) ?? null,
-        input.pk ? JSON.stringify(input.pk) : null, input.pkwa ? JSON.stringify(input.pkwa) : null)
+        input.pk ? JSON.stringify(input.pk) : null, input.pkwa ? JSON.stringify(input.pkwa) : null, input.kem ?? null)
       .run();
     if (!r.meta.changes) return { ok: false, error: "phone_limit" };
   } catch {
@@ -89,7 +94,7 @@ export async function registerPhone(scope: RequestScope, userId: string, input: 
   }
   return {
     ok: true,
-    phone: { id: input.id, user_id: userId, name: input.name, pub: input.pub, att: input.att ?? null, cdj: input.cdj ?? null, model: meta.model, place: meta.place, created_at: ts, asked_at: null, revoked_at: null },
+    phone: { id: input.id, user_id: userId, name: input.name, pub: input.pub, att: input.att ?? null, cdj: input.cdj ?? null, model: meta.model, place: meta.place, created_at: ts, asked_at: null, revoked_at: null, kem: input.kem ?? null },
   };
 }
 
@@ -149,13 +154,25 @@ export async function grantsFor(scope: RequestScope, userId: string, phoneId: st
   const phone = await scope.env.DB.prepare(`SELECT id FROM account_phones WHERE id = ? AND user_id = ? AND revoked_at IS NULL`).bind(phoneId, userId).first();
   if (!phone) return null;
   const rows = await scope.env.DB.prepare(
-    `SELECT g.device_id, d.name AS device_name, g.room, g.epoch, g.epk, g.iv, g.ct, g.cpub, g.sig, g.updated_at
+    `SELECT g.device_id, d.name AS device_name, g.room, g.epoch, g.epk, g.iv, g.ct, g.cpub, g.sig, g.updated_at, g.v, g.kct, g.cpq, g.sig2
        FROM phone_grants g JOIN plus_devices d ON d.id = g.device_id
       WHERE g.phone_id = ? AND d.revoked_at IS NULL AND d.user_id = ? ORDER BY d.created_at`,
   )
     .bind(phoneId, userId)
-    .all<{ device_id: string; device_name: string; room: string; epoch: number; epk: string; iv: string; ct: string; cpub: string | null; sig: string | null; updated_at: string }>();
-  return rows.results.map((r) => ({ device: { id: r.device_id, name: r.device_name }, room: r.room, epoch: r.epoch, epk: r.epk, iv: r.iv, ct: r.ct, cpub: r.cpub, sig: r.sig, at: r.updated_at }));
+    .all<{ device_id: string; device_name: string; room: string; epoch: number; epk: string; iv: string; ct: string; cpub: string | null; sig: string | null; updated_at: string; v: number | null; kct: string | null; cpq: string | null; sig2: string | null }>();
+  return rows.results.map((r) => ({
+    device: { id: r.device_id, name: r.device_name },
+    room: r.room,
+    epoch: r.epoch,
+    epk: r.epk,
+    iv: r.iv,
+    ct: r.ct,
+    cpub: r.cpub,
+    sig: r.sig,
+    at: r.updated_at,
+    // Hybrid (v7): the ML-KEM ciphertext and the computer's ML-DSA-65 key and signature.
+    ...(r.v === 7 && r.kct && r.cpq && r.sig2 ? { v: 7 as const, kct: r.kct, cpq: r.cpq, sig2: r.sig2 } : {}),
+  }));
 }
 
 /** Where each of the account's computers stands on letting this phone in (only for its own account). */
@@ -201,6 +218,11 @@ export async function phonesForDevice(scope: RequestScope, device: LinkedDevice,
     .bind(device.id)
     .all<{ phone_id: string; commit_h: string | null; pnonce: string | null; pake: string | null; pake_answer: string | null }>();
   const roundOf = new Map(rounds.results.map((r) => [r.phone_id, r]));
+  // Hybrid grants: each phone's HMAC over its ML-KEM key for this computer (only it can check it).
+  const macs = await scope.env.DB.prepare(`SELECT phone_id, kem_mac FROM phone_grants WHERE device_id = ? AND kem_mac IS NOT NULL`)
+    .bind(device.id)
+    .all<{ phone_id: string; kem_mac: string }>();
+  const macOf = new Map(macs.results.map((r) => [r.phone_id, r.kem_mac]));
   const since = new Date(now - REVOKED_LISTED_DAYS * 86_400_000).toISOString();
   const revoked = await scope.env.DB.prepare(`SELECT id, revoked_at FROM account_phones WHERE user_id = ? AND revoked_at IS NOT NULL AND revoked_at > ? ORDER BY revoked_at DESC LIMIT 200`)
     .bind(device.user_id, since)
@@ -212,6 +234,8 @@ export async function phonesForDevice(scope: RequestScope, device: LinkedDevice,
       pub: p.pub,
       ...(p.att && p.cdj ? { att: p.att, cdj: p.cdj } : {}),
       ...(p.pk && p.pkwa ? { pk: parseJson<Pk>(p.pk), pkwa: parseJson<Wa>(p.pkwa) } : {}),
+      ...(p.kem ? { kem: p.kem } : {}),
+      ...(p.kem && macOf.has(p.id) ? { kmac: macOf.get(p.id) } : {}),
       ...(p.model ? { model: p.model } : {}),
       ...(placeText(p.place) ? { place: placeText(p.place) } : {}),
       created_at: p.created_at,
@@ -222,7 +246,7 @@ export async function phonesForDevice(scope: RequestScope, device: LinkedDevice,
   };
 }
 
-export type PutGrantResult = { ok: true } | { ok: false; error: "not_found" | "invalid_request" | "not_your_room"; status: number };
+export type PutGrantResult = { ok: true; v: 6 | 7 } | { ok: false; error: "not_found" | "invalid_request" | "not_your_room"; status: number };
 
 /** A computer stores the pairing it sealed to one of its account's phones (in one of its own rooms). */
 export async function putGrant(scope: RequestScope, device: LinkedDevice, phoneId: string, g: GrantInput, now = Date.now()): Promise<PutGrantResult> {
@@ -234,15 +258,42 @@ export async function putGrant(scope: RequestScope, device: LinkedDevice, phoneI
   const room = await scope.env.DB.prepare(`SELECT room FROM plus_rooms WHERE room = ? AND device_id = ?`).bind(g.room, device.id).first();
   if (!room) return { ok: false, error: "not_your_room", status: 409 };
   const ts = new Date(now).toISOString();
+  const v7 = g.v === 7 && !!g.kct && !!g.cpq && !!g.sig2;
+  // One row per computer and phone: a v7 grant replaces the v6 one (its ciphertext is gone from
+  // here), and a v6 one clears any v7 fields. kem_mac stays (the phone's, not the computer's).
   await scope.env.DB.prepare(
-    `INSERT INTO phone_grants (device_id, phone_id, room, epoch, epk, iv, ct, cpub, sig, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO phone_grants (device_id, phone_id, room, epoch, epk, iv, ct, cpub, sig, updated_at, v, kct, cpq, sig2) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(device_id, phone_id) DO UPDATE SET room = excluded.room, epoch = excluded.epoch, epk = excluded.epk, iv = excluded.iv, ct = excluded.ct,
-       cpub = excluded.cpub, sig = excluded.sig, updated_at = excluded.updated_at`,
+       cpub = excluded.cpub, sig = excluded.sig, updated_at = excluded.updated_at, v = excluded.v, kct = excluded.kct, cpq = excluded.cpq, sig2 = excluded.sig2`,
   )
-    .bind(device.id, phoneId, g.room, g.epoch, g.epk, g.iv, g.ct, g.cpub, g.sig, ts)
+    .bind(device.id, phoneId, g.room, g.epoch, g.epk, g.iv, g.ct, g.cpub, g.sig, ts, v7 ? 7 : 6, v7 ? g.kct : null, v7 ? g.cpq : null, v7 ? g.sig2 : null)
     .run();
   // The person allowed it on that computer: its request is answered.
   await scope.env.DB.batch([scope.env.DB.prepare(`DELETE FROM phone_requests WHERE device_id = ? AND phone_id = ?`).bind(device.id, phoneId), bumpRev(scope, phoneId)]);
+  return { ok: true, v: v7 ? 7 : 6 };
+}
+
+export type PutKemResult = { ok: true } | { ok: false; error: "not_found" | "kem_changed"; status: number };
+
+/**
+ * Hybrid grants for a phone admitted before it had an ML-KEM key: the phone publishes the key and,
+ * for one computer that holds a grant for it, an HMAC over it under the MAC key that computer gave
+ * it (the server cannot make one). The key is set once (another key later: refused).
+ */
+export async function putPhoneKem(scope: RequestScope, userId: string, phoneId: string, a: { device: string; kem: string; mac: string }): Promise<PutKemResult> {
+  if (!PHONE_ID_RE.test(phoneId) || !KEM_RE.test(a.kem)) return { ok: false, error: "not_found", status: 404 };
+  const row = await scope.env.DB.prepare(
+    `SELECT p.kem FROM phone_grants g JOIN account_phones p ON p.id = g.phone_id JOIN plus_devices d ON d.id = g.device_id
+      WHERE g.phone_id = ? AND g.device_id = ? AND p.user_id = ? AND p.revoked_at IS NULL AND d.user_id = ? AND d.revoked_at IS NULL`,
+  )
+    .bind(phoneId, a.device, userId, userId)
+    .first<{ kem: string | null }>();
+  if (!row) return { ok: false, error: "not_found", status: 404 };
+  if (row.kem !== null && row.kem !== a.kem) return { ok: false, error: "kem_changed", status: 409 };
+  await scope.env.DB.batch([
+    scope.env.DB.prepare(`UPDATE account_phones SET kem = ? WHERE id = ? AND user_id = ? AND kem IS NULL`).bind(a.kem, phoneId, userId),
+    scope.env.DB.prepare(`UPDATE phone_grants SET kem_mac = ? WHERE phone_id = ? AND device_id = ?`).bind(a.mac, phoneId, a.device),
+  ]);
   return { ok: true };
 }
 

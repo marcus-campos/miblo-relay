@@ -392,6 +392,39 @@ describe("linked computers and the phone registry", () => {
     }
   });
 
+  it("hybrid grants: a phone with an ML-KEM key, a v7 grant replacing the v6 one, an older identity publishing its key once", async () => {
+    // The push test before spends this computer's request budget; this one starts afresh.
+    resetLimits();
+    const phone = admin.browser;
+    const KEM = "K".repeat(1579);
+    const ecdh = crypto.createECDH("prime256v1");
+    ecdh.generateKeys();
+    const id = b64(16);
+    expect((await phone.post("/api/phones", { id, name: "Ana's Pixel", pub: ecdh.getPublicKey().toString("base64url"), kem: KEM })).status).toBe(200);
+    expect((await phone.get("/api/phones")).data.kem).toBe(true);
+    const listed = ((await json("/api/plus/phones", bearer(token))).data.phones as Record<string, unknown>[]).find((p) => p.id === id);
+    expect(listed?.kem).toBe(KEM);
+    const cpub = crypto.createECDH("prime256v1");
+    cpub.generateKeys();
+    const g6 = { room, epoch: 0, epk: ecdh.getPublicKey().toString("base64url"), iv: b64(12), ct: b64(200), cpub: cpub.getPublicKey().toString("base64url"), sig: b64(64) };
+    const r6 = await json(`/api/plus/phones/${id}/grant`, bearer(token, "PUT", g6));
+    expect(r6.data).toEqual({ ok: true, v: 6 });
+    // An older identity's key, bound to this computer by the phone's MAC (only the computer checks it).
+    const mac = b64(32);
+    expect((await phone.req("PUT", `/api/phones/${id}/kem`, { device: deviceId, kem: KEM, mac })).status).toBe(200);
+    expect((await phone.req("PUT", `/api/phones/${id}/kem`, { device: deviceId, kem: "J".repeat(1579), mac })).status).toBe(409);
+    expect(((await json("/api/plus/phones", bearer(token))).data.phones as Record<string, unknown>[]).find((p) => p.id === id)?.kmac).toBe(mac);
+    // A v:7 body missing a field is refused, never stored as v6; a whole one replaces the v6 row.
+    const g7 = { ...g6, v: 7, kct: b64(1088), ct: b64(1500), cpq: b64(1952), sig2: b64(3309) };
+    expect((await json(`/api/plus/phones/${id}/grant`, bearer(token, "PUT", { ...g7, sig2: undefined }))).status).toBe(400);
+    expect((await json(`/api/plus/phones/${id}/grant`, bearer(token, "PUT", { ...g6, ct: b64(1500) }))).status).toBe(400);
+    expect((await json(`/api/plus/phones/${id}/grant`, bearer(token, "PUT", g7))).data).toEqual({ ok: true, v: 7 });
+    const got = (await phone.get(`/api/phones/${id}/grants`)).data.grants as Record<string, unknown>[];
+    expect(got).toHaveLength(1);
+    expect(got[0]).toMatchObject({ v: 7, kct: g7.kct, cpq: g7.cpq, sig2: g7.sig2, ct: g7.ct });
+    await phone.post("/api/phones/revoke", { id });
+  });
+
   it("unlinking a computer kills its token and frees its rooms", async () => {
     const list = await admin.browser.get("/api/plus/devices");
     expect((list.data.devices as { id: string }[]).map((d) => d.id)).toContain(deviceId);

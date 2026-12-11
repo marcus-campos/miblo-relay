@@ -6,7 +6,7 @@
 // turning the grants the computers stored into pairings. No pairing, key or token ever comes from a
 // link, a QR code or the server in the clear.
 import { call } from "@/components/community/security";
-import { b64url, computerFingerprint, openGrant, phoneRegChallenge, randomNonce, sasCode, sasCommit, verifyGrantSig, type Grant } from "@/lib/relay-crypto";
+import { b64url, computerFingerprint, fromB64url, importMacKey, kemKeys, kemMacText, kemPhoneId, newKemSeed, openGrant, openGrantV7, phoneMac, phoneRegChallenge, randomNonce, sasCode, sasCommit, unwrapKemSeed, verifyGrantSig, verifyGrantSigV7, wrapKemSeed, type Grant, type GrantPayload, type GrantV7, type SignedGrantV7, type WrappedSeed } from "@/lib/relay-crypto";
 import { assertAnyPhonePasskey, assertPhonePasskey, createPhonePasskey, rpIdFor, type Assertion } from "@/lib/webauthn";
 import { confOf, pakeChallenge, phoneAnswer, phoneReuseChallenge, sidOf } from "@/lib/pake";
 import { AppLockedError, isAppLocked } from "./lock-state";
@@ -15,10 +15,12 @@ import { listPairings, saveIdentity, savePairingFromGrant, type AccountIdentity,
 export type { Pin, SasRound };
 /** `pk` (v7): a phone's passkey public key, so a new identity of this phone can re-use it. */
 export type PhonePk = { id: string; x: string; y: string };
-export type AccountPhones = { uid: string; phones: { id: string; name: string; passkey: boolean; created_at: string }[]; passkeys?: PhonePk[] };
+/** `kem` (hybrid grants): the server stores phones' ML-KEM keys (a phone then derives its id from its key). */
+export type AccountPhones = { uid: string; phones: { id: string; name: string; passkey: boolean; created_at: string }[]; passkeys?: PhonePk[]; kem?: boolean };
 /** v7: the computer's share of the current attempt of its code exchange. */
 export type PakeRound = { n: number; rs: string; ya: string; wrong: number };
-export type GrantRow = Grant & { device: { id: string; name: string }; at: string; cpub?: string | null; sig?: string | null };
+/** `cpq`/`sig2` (hybrid, v7): the computer's ML-DSA-65 key and its signature. */
+export type GrantRow = Grant & { device: { id: string; name: string }; at: string; cpub?: string | null; sig?: string | null; cpq?: string | null; sig2?: string | null };
 export type RequestRow = {
   device: { id: string; name: string };
   state: "pending" | "confirm" | "denied" | "expired";
@@ -112,11 +114,17 @@ export function deviceName(ua: string): string {
  * a random id, and (`passkeys`) a passkey created over the v6 registration challenge.
  * -> the identity (not registered yet) and the registration to send.
  */
-export async function makeIdentity(uid: string, name: string, passkeys: boolean, known: PhonePk[] = []): Promise<{ identity: AccountIdentity; att?: string; cdj?: string; pk?: PhonePk; pkwa?: Assertion }> {
+export async function makeIdentity(uid: string, name: string, passkeys: boolean, known: PhonePk[] = [], opts: { kem?: boolean } = {}): Promise<{ identity: AccountIdentity; att?: string; cdj?: string; pk?: PhonePk; pkwa?: Assertion }> {
   const pair = (await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"])) as CryptoKeyPair;
   const pub = b64url(new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey)));
-  const id = randomNonce(16);
-  const base = { uid, id, name, priv: pair.privateKey, pub, at: Date.now(), registered: false, pins: [], rounds: [] };
+  // Hybrid grants: an ML-KEM-768 key, and an id derived from it (the computers then know this
+  // phone has one, and that the account lists exactly that one).
+  // Only with a server that stores it (`kem`: GET /api/phones says so): an id that commits to a key
+  // the account does not list would be refused by the computers. Otherwise the key is made on the
+  // next pass and published to each computer (publishKem).
+  const k = opts.kem ? await makeKem() : null;
+  const id = k ? await kemPhoneId(k.kem) : randomNonce(16);
+  const base = { uid, id, name, priv: pair.privateKey, pub, at: Date.now(), registered: false, pins: [], rounds: [], ...(k ? { kem: k.kem, kemSeed: k.kemSeed } : {}) };
   if (!passkeys) return { identity: { ...base, credId: null } };
   // v7: one passkey per phone. A passkey of this account that this device holds (the account
   // lists their public keys) is proven with an assertion over this new identity; only when none
@@ -135,6 +143,55 @@ export async function makeIdentity(uid: string, name: string, passkeys: boolean,
   return { identity: { ...base, credId: made.credId }, att: made.att, cdj: made.cdj };
 }
 
+/** A new ML-KEM-768 key: its encapsulation key and its seed, wrapped (the raw seed is wiped). */
+export async function makeKem(): Promise<{ kem: string; kemSeed: WrappedSeed }> {
+  const seed = newKemSeed();
+  try {
+    return { kem: kemKeys(seed).kem, kemSeed: await wrapKemSeed(seed) };
+  } finally {
+    seed.fill(0);
+  }
+}
+
+/** This identity's ML-KEM secret key (from its wrapped seed); throws when it has none. */
+async function kemSecretOf(me: AccountIdentity): Promise<Uint8Array> {
+  if (!me.kem || !me.kemSeed) throw new Error("no kem");
+  const seed = await unwrapKemSeed(me.kemSeed);
+  try {
+    const k = kemKeys(seed);
+    if (k.kem !== me.kem) throw new Error("bad kem");
+    return k.secretKey;
+  } finally {
+    seed.fill(0);
+  }
+}
+
+/** An identity made before hybrid grants gets its ML-KEM key (once; saved). -> the identity. */
+export async function ensureKem(me: AccountIdentity): Promise<AccountIdentity> {
+  if (me.kem && me.kemSeed) return me;
+  const k = await makeKem();
+  const next = { ...me, kem: k.kem, kemSeed: k.kemSeed };
+  await saveIdentity(next);
+  return next;
+}
+
+/** Whether `g` is a hybrid (v7) grant. */
+const isV7 = (g: GrantRow): g is GrantRow & GrantV7 => g.v === 7;
+
+/** Whether `g` carries valid signatures by the computer key(s) it names: both for a v7 grant. */
+export async function grantSigOk(phone: string, g: GrantRow): Promise<boolean> {
+  if (typeof g.cpub !== "string" || typeof g.sig !== "string") return false;
+  if (isV7(g)) return typeof g.cpq === "string" && typeof g.sig2 === "string" && verifyGrantSigV7(phone, { ...g, cpub: g.cpub, sig: g.sig, cpq: g.cpq, sig2: g.sig2 } as SignedGrantV7);
+  return verifyGrantSig(phone, { ...g, cpub: g.cpub, sig: g.sig });
+}
+
+/** Opens a grant of either version with this identity's keys. */
+export async function openAnyGrant(me: AccountIdentity, g: GrantRow): Promise<GrantPayload> {
+  if (!isV7(g)) return openGrant(me.priv, me.id, g);
+  if (!me.kem) throw new Error("no kem");
+  return openGrantV7(me.priv, await kemSecretOf(me), { id: me.id, pub: me.pub, kem: me.kem }, g);
+}
+
 /**
  * v7: what joining does with passkeys. None of the account's on this device's list: make one (no
  * question). Some: ask once ("Usar a mesma?") unless the person already chose to re-use (remembered);
@@ -151,7 +208,7 @@ export type RegisterResult = "ok" | "mfa" | "mfa_setup" | "limit" | "error";
 /** Registers the identity with the account (needs the second factor passed in the last 5 minutes). */
 export async function registerIdentity(csrf: string, made: { identity: AccountIdentity; att?: string; cdj?: string; pk?: PhonePk; pkwa?: Assertion }): Promise<RegisterResult> {
   const { identity: me } = made;
-  const r = await call("/api/phones", { id: me.id, name: me.name, pub: me.pub, ...(made.att && made.cdj ? { att: made.att, cdj: made.cdj } : {}), ...(made.pk && made.pkwa ? { pk: made.pk, pkwa: made.pkwa } : {}) }, csrf);
+  const r = await call("/api/phones", { id: me.id, name: me.name, pub: me.pub, ...(made.att && made.cdj ? { att: made.att, cdj: made.cdj } : {}), ...(made.pk && made.pkwa ? { pk: made.pk, pkwa: made.pkwa } : {}), ...(me.kem ? { kem: me.kem } : {}) }, csrf);
   if (r.status === 200) {
     await saveIdentity({ ...me, registered: true });
     return "ok";
@@ -176,7 +233,8 @@ const ROUND_OPEN_MS = 15 * 60_000;
 /** The "Novo computador" card is offered only this long after the code was shown. */
 const CONFIRM_MS = 30 * 60_000;
 
-export type ShownCode = { device: string; name: string; code: string; cpub: string; fp: string };
+/** `cpq` (hybrid): the ML-DSA-65 key of the computer whose grant asks to be confirmed (pinned with it). */
+export type ShownCode = { device: string; name: string; code: string; cpub: string; fp: string; cpq?: string };
 export type SasStep = { rounds: SasRound[]; answers: { device: string; commit: string; pnonce: string }[]; codes: ShownCode[]; mismatch: string[]; alert: boolean };
 
 /**
@@ -243,10 +301,20 @@ export async function sendSasAnswers(csrf: string, phone: string, answers: SasSt
  * (unsigned, a signature that does not verify, or a key this phone never saw: a grant the server
  * could have made itself).
  */
-export async function grantVerdict(phone: string, pins: Pin[], rounds: SasRound[], g: GrantRow, now = Date.now()): Promise<"ok" | "confirm" | "bad"> {
+export async function grantVerdict(phone: string, pins: Pin[], rounds: SasRound[], g: GrantRow, now = Date.now()): Promise<"ok" | "confirm" | "bad" | "pq_changed"> {
   if (typeof g.cpub !== "string" || typeof g.sig !== "string") return "bad";
-  if (!(await verifyGrantSig(phone, { ...g, cpub: g.cpub, sig: g.sig }))) return "bad";
-  if (pins.some((p) => p.cpub === g.cpub)) return "ok";
+  if (!(await grantSigOk(phone, g))) return "bad";
+  const pin = pins.find((p) => p.cpub === g.cpub);
+  if (pin) {
+    // Hybrid pin: both keys and both signatures, and no classic grant once a hybrid one came. A
+    // grant that breaks that but is signed by the pinned P-256 key ("pq_changed": that computer
+    // lost its ML-DSA key or went back to an older Miblo) is not a dead end: syncGrants takes it
+    // with the classic pin, drops the post-quantum part of the pin (pinned again only when the
+    // person confirms that computer's code again) and says so.
+    if (pin.cpq && (!isV7(g) || g.cpq !== pin.cpq)) return "pq_changed";
+    if (pin.v7 && !isV7(g)) return "pq_changed";
+    return "ok";
+  }
   // Only the computer of a code shown in the last half hour, which did not turn it down.
   if (rounds.some((r) => r.cpub === g.cpub && r.code && !r.denied && now - (r.revealedAt ?? r.at) < CONFIRM_MS)) return "confirm";
   return "bad";
@@ -298,7 +366,9 @@ export async function pinByCode(me: AccountIdentity, g: GrantRow, payload: { con
     // (a phone that reads its grant late still pins it; the run goes once used).
     if (r.cpub !== g.cpub) continue;
     if ((await confOf(r.isk)) !== payload.conf) continue;
-    const pins = [...(me.pins ?? []).filter((p) => p.cpub !== g.cpub), { cpub: g.cpub, device: g.device.id, name: g.device.name.slice(0, 40), at: now }];
+    // A hybrid grant (both signatures checked by the caller) pins the ML-DSA-65 key with the code too.
+    const pq = isV7(g) && typeof g.cpq === "string" ? { cpq: g.cpq, v7: true } : {};
+    const pins = [...(me.pins ?? []).filter((p) => p.cpub !== g.cpub), { cpub: g.cpub, device: g.device.id, name: g.device.name.slice(0, 40), at: now, ...pq }];
     const next = { ...me, pins, pakes: (me.pakes ?? []).filter((x) => x !== r) };
     await saveIdentity(next);
     return next;
@@ -314,9 +384,10 @@ export function pairingsFor(all: StoredPairing[], uid: string | null): { keep: S
 }
 
 /** The person confirmed on the phone that they typed this computer's code there: pinned. */
-export async function confirmComputer(me: AccountIdentity, c: { cpub: string; device: string; name: string }): Promise<AccountIdentity> {
+export async function confirmComputer(me: AccountIdentity, c: { cpub: string; device: string; name: string; cpq?: string }): Promise<AccountIdentity> {
   if (isAppLocked()) throw new AppLockedError();
-  const pins = [...(me.pins ?? []).filter((p) => p.cpub !== c.cpub), { cpub: c.cpub, device: c.device, name: c.name.slice(0, 40), at: Date.now() }];
+  const pq = c.cpq ? { cpq: c.cpq, v7: true } : {};
+  const pins = [...(me.pins ?? []).filter((p) => p.cpub !== c.cpub), { cpub: c.cpub, device: c.device, name: c.name.slice(0, 40), at: Date.now(), ...pq }];
   const next = { ...me, pins };
   await saveIdentity(next);
   return next;
@@ -339,40 +410,83 @@ export async function rejectComputer(me: AccountIdentity, cpub: string): Promise
  * and the app says so). Residual: withholding grants delays new keys (a denial of service only).
  * -> the pairings now kept, or null when the grants could not be read (nothing changes then).
  */
-export async function syncGrants(me: AccountIdentity, grants: GrantRow[]): Promise<{ pairings: StoredPairing[]; changed: boolean; confirm: ShownCode[]; issue: GrantIssue | null } | null> {
+export async function syncGrants(
+  me: AccountIdentity,
+  grants: GrantRow[],
+  opts: { csrf?: string; post?: typeof call; now?: number } = {},
+): Promise<{ pairings: StoredPairing[]; changed: boolean; confirm: ShownCode[]; issue: GrantIssue | null; me: AccountIdentity; pqChanged: string[] } | null> {
   let changed = false;
+  // Hybrid grants: an identity made before them gets its ML-KEM key now (kept from then on).
+  me = await ensureKem(me);
   const rooms = new Set<string>();
   const confirm: ShownCode[] = [];
   let issue: GrantIssue | null = null;
+  const pqChanged: string[] = [];
   for (const g of grants.slice(0, 16)) {
     const name = String(g.device?.name ?? "").slice(0, 40);
     try {
       // v7: a computer this phone typed the code of: its grant's confirmation pins it.
       if (typeof g.cpub === "string" && typeof g.sig === "string" && !(me.pins ?? []).some((p) => p.cpub === g.cpub) && (me.pakes ?? []).some((r) => r.cpub === g.cpub)
-        && (await verifyGrantSig(me.id, { ...g, cpub: g.cpub, sig: g.sig }))) {
-        const payload = await openGrant(me.priv, me.id, g);
+        && (await grantSigOk(me.id, g))) {
+        const payload = await openAnyGrant(me, g);
         const pinned = await pinByCode(me, g, payload as { conf?: unknown });
         if (pinned) me = pinned;
       }
-      const verdict = await grantVerdict(me.id, me.pins ?? [], me.rounds ?? [], g);
+      let verdict = await grantVerdict(me.id, me.pins ?? [], me.rounds ?? [], g);
+      if (verdict === "pq_changed") {
+        pqChanged.push(name);
+        me = { ...me, pins: (me.pins ?? []).map((p) => (p.cpub === g.cpub ? { cpub: p.cpub, device: p.device, name: p.name, at: p.at } : p)) };
+        await saveIdentity(me);
+        verdict = "ok";
+      }
       if (verdict === "confirm") {
         const r = (me.rounds ?? []).find((x) => x.cpub === g.cpub && x.code && !x.denied)!;
-        if (!confirm.some((c) => c.cpub === g.cpub)) confirm.push({ device: g.device.id, name: g.device.name, code: r.code!, cpub: g.cpub!, fp: await computerFingerprint(g.cpub!) });
+        if (!confirm.some((c) => c.cpub === g.cpub)) confirm.push({ device: g.device.id, name: g.device.name, code: r.code!, cpub: g.cpub!, fp: await computerFingerprint(g.cpub!), ...(isV7(g) && g.cpq ? { cpq: g.cpq } : {}) });
         continue;
       }
       if (verdict !== "ok") {
         issue ??= { kind: await grantProblem(me, g), device: name };
         continue;
       }
-      const payload = await openGrant(me.priv, me.id, g);
+      const payload = await openAnyGrant(me, g);
       rooms.add(payload.room);
       if (await savePairingFromGrant(payload, { id: me.id, credId: me.credId, uid: me.uid }, g.device.id, g.cpub!)) changed = true;
+      if (isV7(g)) {
+        // That computer sends this phone hybrid grants: a classic one from it is refused from now on.
+        const pin = (me.pins ?? []).find((p) => p.cpub === g.cpub);
+        if (pin && !pin.v7) {
+          me = { ...me, pins: (me.pins ?? []).map((p) => (p === pin ? { ...p, v7: true } : p)) };
+          await saveIdentity(me);
+        }
+      } else if (opts.csrf !== undefined) {
+        me = await publishKem(me, g.device.id, payload.macKey, opts);
+      }
     } catch {
       // Not for this phone, or tampered: ignored (and said, for the waiting screen's details).
       issue ??= { kind: "bad_key", device: name };
     }
   }
-  return { pairings: (await listPairings()).filter((p) => p.acct?.uid === me.uid), changed, confirm, issue };
+  return { pairings: (await listPairings()).filter((p) => p.acct?.uid === me.uid), changed, confirm, issue, me, pqChanged };
+}
+
+/** How often this phone publishes its ML-KEM key again to a computer that still sends classic grants. */
+export const KEM_RESEND_MS = 60 * 60_000;
+
+/**
+ * A computer still seals this phone's grants classic-only: this phone publishes its ML-KEM key to
+ * it, with an HMAC under the MAC key that computer gave it (the server cannot make one), at most
+ * every KEM_RESEND_MS. A computer without hybrid grants ignores it. -> the identity (kemSent noted).
+ */
+export async function publishKem(me: AccountIdentity, device: string, macKey: string, opts: { csrf?: string; post?: typeof call; now?: number } = {}): Promise<AccountIdentity> {
+  const now = opts.now ?? Date.now();
+  if (!me.kem || isAppLocked() || !/^[A-Za-z0-9_-]{1,64}$/.test(device)) return me;
+  if ((me.kemSent ?? []).some((x) => x.device === device && now - x.at < KEM_RESEND_MS)) return me;
+  const mac = await phoneMac(await importMacKey(fromB64url(macKey)), kemMacText(me.id, me.kem));
+  const r = await (opts.post ?? call)(`/api/phones/${me.id}/kem`, { device, kem: me.kem, mac }, opts.csrf ?? "", "PUT").catch(() => null);
+  if (!r || r.status !== 200) return me;
+  const next = { ...me, kemSent: [...(me.kemSent ?? []).filter((x) => x.device !== device), { device, at: now }].slice(-16) };
+  await saveIdentity(next);
+  return next;
 }
 
 /**
@@ -383,9 +497,9 @@ export async function syncGrants(me: AccountIdentity, grants: GrantRow[]): Promi
  */
 export type GrantIssue = { kind: "bad_sig" | "bad_key" | "not_pinned"; device: string };
 async function grantProblem(me: AccountIdentity, g: GrantRow): Promise<GrantIssue["kind"]> {
-  if (typeof g.cpub !== "string" || typeof g.sig !== "string" || !(await verifyGrantSig(me.id, { ...g, cpub: g.cpub, sig: g.sig }))) return "bad_sig";
+  if (typeof g.cpub !== "string" || typeof g.sig !== "string" || !(await grantSigOk(me.id, g))) return "bad_sig";
   try {
-    await openGrant(me.priv, me.id, g);
+    await openAnyGrant(me, g);
   } catch {
     return "bad_key";
   }

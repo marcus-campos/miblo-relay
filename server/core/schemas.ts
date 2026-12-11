@@ -58,7 +58,15 @@ export const phoneRegisterSchema = z.object({
   // v7: the passkey this phone already has, proven by an assertion over this identity.
   pk: z.object({ id: b64(2, 1400), x: b64(43, 43), y: b64(43, 43) }).strict().optional(),
   pkwa: z.object({ cred: b64(2, 1400), ad: b64(16, 1400), cdj: b64(16, 2800), sig: b64(8, 120) }).strict().optional(),
+  // Hybrid grants: the phone's ML-KEM-768 encapsulation key (1184 bytes); its id is derived from it.
+  kem: b64(1579, 1579).optional(),
 });
+/** Hybrid grants for a phone admitted before it had an ML-KEM key: the key, with its HMAC for one computer. */
+export const phoneKemSchema = z.object({
+  device: z.string().min(1).max(64).regex(/^[A-Za-z0-9_-]+$/),
+  kem: b64(1579, 1579),
+  mac: b64(43, 43),
+}).strict();
 export const phoneRevokeSchema = z.object({ id: z.string().regex(/^[A-Za-z0-9_-]{22}$/) });
 // A computer's identity key (ECDSA P-256, raw uncompressed: 87 base64url characters, 0x04 first).
 const cpubSchema = b64(87, 87).regex(/^B/);
@@ -82,7 +90,10 @@ export const phonePakeSchema = z.object({
   tag: b64(43, 43),
   wa: z.object({ cred: b64(2, 1400), ad: b64(16, 1400), cdj: b64(16, 2800), sig: b64(8, 120) }).strict().optional(),
 }).strict();
-export const grantSchema = z.object({
+// v6 (exactly as before, so old computers are unchanged) or v7, the hybrid grant: also sealed to
+// the phone's ML-KEM-768 key (kct: the 1088-byte ciphertext) and signed by the computer's ML-DSA-65
+// key too (cpq: 1952 bytes, sig2: 3309 bytes). Only v7 gets the larger caps.
+const grantV6Schema = z.object({
   room: z.string().regex(/^[A-Za-z0-9_-]{22}$/),
   epoch: z.number().int().min(0).max(1_000_000),
   epk: b64(87, 87),
@@ -91,6 +102,15 @@ export const grantSchema = z.object({
   cpub: cpubSchema,
   sig: b64(86, 86),
 });
+const grantV7Schema = grantV6Schema.extend({
+  v: z.literal(7),
+  kct: b64(1451, 1451),
+  ct: b64(32, 2048),
+  cpq: b64(2603, 2603),
+  sig2: b64(4412, 4412),
+}).strict();
+// A body that says v:7 is a v7 grant or nothing (never read as a v6 one with its fields dropped).
+export const grantSchema = z.union([grantV7Schema, grantV6Schema.extend({ v: z.literal(6).optional() })]);
 export const phoneSasSchema = z
   .object({
     device: z.string().min(1).max(64).regex(/^[A-Za-z0-9_-]+$/),

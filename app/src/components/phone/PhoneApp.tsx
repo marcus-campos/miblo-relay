@@ -170,7 +170,7 @@ type JoinState =
   | { k: "signedOut" }
   | { k: "mfa"; state: MfaState }
   | { k: "mfaSetup" }
-  | { k: "join"; uid: string; email: string; csrf: string; passkeys: PhonePk[] }
+  | { k: "join"; uid: string; email: string; csrf: string; passkeys: PhonePk[]; kem?: boolean }
   | { k: "ready"; uid: string; email: string; csrf: string; me: AccountIdentity; requests: RequestRow[] }
   | { k: "error" };
 type NotifyState = "unknown" | "unsupported" | "ios-install" | "default" | "denied" | "enabled" | "busy";
@@ -396,7 +396,7 @@ export function PhoneApp({ lang }: { lang: Locale }) {
       if (!loaded || !loaded.registered || !acct.phones.some((x) => x.id === loaded.id)) {
         // Not joined yet, or removed from the account: (again) a new identity.
         if (loaded) await deleteIdentity(acct.uid).catch(() => {});
-        return setJoin({ k: "join", uid: acct.uid, email: st.email ?? "", csrf: st.csrf ?? "", passkeys: Array.isArray(acct.passkeys) ? acct.passkeys : [] });
+        return setJoin({ k: "join", uid: acct.uid, email: st.email ?? "", csrf: st.csrf ?? "", passkeys: Array.isArray(acct.passkeys) ? acct.passkeys : [], kem: acct.kem === true });
       }
       let me: AccountIdentity = loaded;
       const meNow = me;
@@ -420,8 +420,13 @@ export function PhoneApp({ lang }: { lang: Locale }) {
       const meSynced = me;
       setJoin((cur) => (cur.k === "ready" && cur.me.id === meSynced.id ? { ...cur, me: meSynced, requests: got.requests } : cur));
       const before = (await listPairings()).filter((x) => x.acct).map((x) => x.room);
-      const r = await syncGrants(me, got.grants);
+      const r = await syncGrants(me, got.grants, { csrf: st.csrf ?? "" });
       if (!alive || !r) return;
+      // Hybrid grants: the identity may have gained its ML-KEM key or a pin's ratchet in the pass.
+      if (r.me !== me) {
+        const meNext = r.me;
+        setJoin((cur) => (cur.k === "ready" && cur.me.id === meNext.id ? { ...cur, me: meNext } : cur));
+      }
       setToConfirm(r.confirm);
       setGrantIssue(r.issue);
       if (r.changed) {
@@ -502,7 +507,7 @@ export function PhoneApp({ lang }: { lang: Locale }) {
     setJoinBusy(true);
     setJoinNote(null);
     try {
-      const made = await makeIdentity(join.uid, deviceName(navigator.userAgent), passkeys === true, plan === "reuse" ? join.passkeys : []);
+      const made = await makeIdentity(join.uid, deviceName(navigator.userAgent), passkeys === true, plan === "reuse" ? join.passkeys : [], { kem: join.kem === true });
       const r = await registerIdentity(join.csrf, made);
       if (r === "ok") setJoinTick((n) => n + 1);
       else if (r === "mfa") {
