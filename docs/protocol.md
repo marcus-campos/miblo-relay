@@ -1419,7 +1419,7 @@ The 6-digit code exchange (v7, X25519 CPace) is not changed. Its session key onl
 - **Web Push** (RFC 8291, P-256 ECDH) and **VAPID** (ES256): set by the browsers' push services; no post-quantum variant exists. Each push is short-lived and carries no long-lived key.
 - **Passkeys (WebAuthn)**: the authenticator chooses the algorithm (ES256 or Ed25519). They prove presence now; a future break does not reopen a past approval.
 - **The Cloudflare Access JWT** on the admin pages: Cloudflare's, short-lived.
-- **TLS**: the browser's and Cloudflare's (they already negotiate X25519MLKEM768 where both sides can).
+- **TLS**: the browser's and the host's (Cloudflare, or the self-hosted server's proxy); not changed here, and whether a given edge negotiates a hybrid key exchange is checked separately.
 - **The Miblo Desk on the LAN, its Wi-Fi setup box and firmware 1.x**: unchanged by decision; the device firmware is not touched.
 
 ### Residual risks

@@ -92,11 +92,17 @@ describe("hybrid grants: what the phone accepts", () => {
     const out = await publishKem(id, "dev_1", v.kemMac.macKey, { csrf: "c", post: post as never, now: 10 });
     expect(post).toHaveBeenCalledWith(`/api/phones/${v.phone.id}/kem`, { device: "dev_1", kem: v.phone.kem, mac: v.kemMac.mac }, "c", "PUT");
     expect(out.kemSent).toEqual([{ device: "dev_1", at: 10 }]);
-    // Not again within the hour; an old server (404) changes nothing.
+    // Not again within the hour.
     await publishKem(out, "dev_1", v.kemMac.macKey, { csrf: "c", post: post as never, now: 20 });
     expect(post).toHaveBeenCalledTimes(1);
+    // An old server (404, no such route) is not asked on every pass either: once an hour at most.
     const old = vi.fn(async () => ({ status: 404, data: {} }));
-    expect(await publishKem(id, "dev_2", v.kemMac.macKey, { csrf: "c", post: old as never, now: 10 })).toBe(id);
+    const tried = await publishKem(id, "dev_2", v.kemMac.macKey, { csrf: "c", post: old as never, now: 10 });
+    await publishKem(tried, "dev_2", v.kemMac.macKey, { csrf: "c", post: old as never, now: 20 });
+    expect(old).toHaveBeenCalledTimes(1);
+    // A network failure is no answer: tried again on the next pass.
+    const down = vi.fn(async () => ({ status: 0, data: {} }));
+    expect(await publishKem(id, "dev_3", v.kemMac.macKey, { csrf: "c", post: down as never, now: 10 })).toBe(id);
   });
 
   it("new phone, server without hybrid support: a random id and no key at registration (the computers take it as an old phone)", async () => {

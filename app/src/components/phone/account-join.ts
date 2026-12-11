@@ -171,8 +171,8 @@ export async function ensureKem(me: AccountIdentity): Promise<AccountIdentity> {
   if (me.kem && me.kemSeed) return me;
   const k = await makeKem();
   const next = { ...me, kem: k.kem, kemSeed: k.kemSeed };
-  await saveIdentity(next);
-  return next;
+  // Another tab may have given it a key first: that one is kept, and used here too.
+  return (await saveIdentity(next)) ?? next;
 }
 
 /** Whether `g` is a hybrid (v7) grant. */
@@ -475,7 +475,8 @@ export const KEM_RESEND_MS = 60 * 60_000;
 /**
  * A computer still seals this phone's grants classic-only: this phone publishes its ML-KEM key to
  * it, with an HMAC under the MAC key that computer gave it (the server cannot make one), at most
- * every KEM_RESEND_MS. A computer without hybrid grants ignores it. -> the identity (kemSent noted).
+ * every KEM_RESEND_MS (whatever the answer). A computer without hybrid grants ignores it. -> the
+ * identity (kemSent noted).
  */
 export async function publishKem(me: AccountIdentity, device: string, macKey: string, opts: { csrf?: string; post?: typeof call; now?: number } = {}): Promise<AccountIdentity> {
   const now = opts.now ?? Date.now();
@@ -483,7 +484,9 @@ export async function publishKem(me: AccountIdentity, device: string, macKey: st
   if ((me.kemSent ?? []).some((x) => x.device === device && now - x.at < KEM_RESEND_MS)) return me;
   const mac = await phoneMac(await importMacKey(fromB64url(macKey)), kemMacText(me.id, me.kem));
   const r = await (opts.post ?? call)(`/api/phones/${me.id}/kem`, { device, kem: me.kem, mac }, opts.csrf ?? "", "PUT").catch(() => null);
-  if (!r || r.status !== 200) return me;
+  // Any answer counts as an attempt (an older server without the route, 409, 429): tried again only
+  // after KEM_RESEND_MS, never on every pass. Only a network failure is retried at once.
+  if (!r || r.status === 0) return me;
   const next = { ...me, kemSent: [...(me.kemSent ?? []).filter((x) => x.device !== device), { device, at: now }].slice(-16) };
   await saveIdentity(next);
   return next;

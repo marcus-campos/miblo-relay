@@ -182,9 +182,20 @@ export async function loadIdentity(uid: string): Promise<AccountIdentity | null>
   return (await run<AccountIdentity | undefined>("readonly", (s) => s.get(uid) as IDBRequest<AccountIdentity | undefined>, IDENTITY)) ?? null;
 }
 
-export async function saveIdentity(id: AccountIdentity): Promise<void> {
-  const held = await run<AccountIdentity | undefined>("readonly", (s) => s.get(id.uid) as IDBRequest<AccountIdentity | undefined>, IDENTITY);
-  await run("readwrite", (s) => s.put(withHeldKem(id, held ?? null)), IDENTITY);
+export async function saveIdentity(id: AccountIdentity): Promise<AccountIdentity> {
+  // Read and write in one transaction: two tabs giving an older identity its ML-KEM key at once
+  // keep the first key stored, never one each (a computer may already have pinned the first).
+  // -> what was stored (the held key, when there was one).
+  let stored = id;
+  await run("readwrite", (s) => {
+    const get = s.get(id.uid) as IDBRequest<AccountIdentity | undefined>;
+    get.onsuccess = () => {
+      stored = withHeldKem(id, get.result ?? null);
+      s.put(stored);
+    };
+    return get;
+  }, IDENTITY);
+  return stored;
 }
 
 /**
